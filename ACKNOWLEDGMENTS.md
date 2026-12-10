@@ -1,8 +1,11 @@
 # Credits and implementation notes
 
 The Python reader, conversion code, command launcher, and Objective-C++ export
-helper were developed for this project with AI assistance. No third-party source
-code or example notes are vendored in this repository.
+helper were developed for this project with AI assistance. No example notes are
+included. The Mac exporter uses system frameworks; the browser paginator bundles
+[pdf-lib 1.17.1](https://github.com/Hopding/pdf-lib/tree/v1.17.1). Its
+[MIT license](ipad/vendor/LICENSE-pdf-lib.md) and [component notices](ipad/vendor/NOTICES.txt)
+ship alongside the unmodified browser library.
 
 ## Apple frameworks
 

@@ -7,6 +7,21 @@ It keeps pen colors, moved or scaled handwriting, and erased portions. It also
 leaves the page background unpainted, though your PDF app may still show white
 pages.
 
+## On iPad
+**[Open the iPad paginator in Safari](https://tbhojo.github.io/notepress/)**.
+It runs on your iPad and saves a PDF to Files. No Mac, account, or file upload.
+Open the page while online; once loaded it can process a file without a connection.
+
+Start with a **complete** tall PDF or a high-resolution transparent PNG saved in
+Files. If Notes offers **Share → Markup**, save the PDF to **On My iPad** and
+check the last handwriting before choosing it in the paginator. If you already
+have a readable multipage PDF, keep it as-is.
+
+This is a preview for **files Notes lets you save**. Safari can't read the Notes
+library, recover a missing bottom section, sharpen a blurry export, or remove
+a background painted by Notes. Testing uses desktop WebKit with iPad emulation;
+the Notes share sheet and saving on a physical iPad still need verification.
+
 ## Why bother?
 Handwriting in Notes often lives on one long canvas. Depending on the note and
 device, a normal PDF or print export can cut off after the first page, squeeze

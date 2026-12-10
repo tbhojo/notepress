@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f2f2f7" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0f1013" media="(prefers-color-scheme: dark)">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; img-src 'none'; font-src 'none'; media-src 'none'; worker-src 'self'">
+<meta name="description" content="On-device PDF page splitter for tall Apple Notes exports. Choose a PDF or PNG, paginate it into Letter-size pages, and save the result to Files on iPad.">
+<title>NotePress PDF Paginator for Apple Notes files</title>
+<link rel="stylesheet" href="style.css">
+<script src="vendor/pdf-lib.min.js" defer></script>
+<script src="paginate.js" defer></script>
+<script src="app.js" defer></script>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <p class="eyebrow">NotePress · runs on this iPad</p>
+    <h1>PDF Paginator</h1>
+    <p class="lede">Turn one tall Apple Notes export into readable, Letter-size PDF pages. Choose a file, paginate it, and save the result back to Files.</p>
+  </header>
+
+  <main class="stack" aria-labelledby="choose-title">
+    <section class="card" aria-labelledby="choose-title">
+      <h2 id="choose-title">Choose your Notes export</h2>
+
+      <label class="file-pick" for="file">
+        <input class="file-input" id="file" name="file" type="file" accept=".pdf,application/pdf,.png,image/png" aria-describedby="input-help file-summary">
+        <strong>Choose PDF or PNG</strong>
+        <span>Opens Files. Your file is not uploaded.</span>
+      </label>
+
+      <p class="file-summary" id="file-summary" aria-live="polite">No file chosen</p>
+      <p class="hint" id="input-help">Accepts a single tall page saved as PDF, or a tall PNG. The export must come from Notes or another app that already produced the file.</p>
+
+      <div class="actions">
+        <button class="button primary" id="paginate" type="button" disabled>Paginate into Letter PDF</button>
+        <button class="button secondary" id="clear" type="button">Clear</button>
+      </div>
+
+      <p class="status" id="status" role="status" aria-live="polite">Choose a PDF or PNG export to begin.</p>
+      <p class="error" id="error" role="alert" hidden></p>
+    </section>
+
+    <section class="card result" id="result" aria-labelledby="result-title" hidden>
+      <h2 id="result-title" tabindex="-1">Your paginated PDF is ready</h2>
+      <p class="result-summary" id="result-summary"></p>
+      <div class="actions">
+        <a class="button primary" id="download" href="#" download hidden>Download PDF</a>
+        <button class="button secondary" id="share" type="button" hidden>Share or Save to Files</button>
+      </div>
+      <p class="hint">In the save dialog, choose <strong>On My iPad</strong>. Check the page order and the last mark on the note before deleting the original export.</p>
+    </section>
+  </main>
+
+  <section class="card" aria-labelledby="steps-title">
+    <h2 id="steps-title">Get the export into Files first</h2>
+    <ol class="steps">
+      <li>Open the note in Notes and tap <strong>Share</strong>. Choose <strong>Send a Copy</strong> as PDF, or use <strong>Markup</strong> if Notes offers it, and save the result in <strong>Files → On My iPad</strong>.</li>
+      <li>Return to this page, tap <strong>Choose PDF or PNG</strong>, and pick that saved export from Files.</li>
+      <li>Tap <strong>Paginate into Letter PDF</strong>, then <strong>Download PDF</strong> and save it under <strong>On My iPad</strong>.</li>
+    </ol>
+    <p class="hint">If Notes exports several Letter pages already, keep them as they are. This tool works from a single tall page and cannot rejoin pages that Notes split.</p>
+  </section>
+
+  <section class="card" aria-labelledby="limits-title">
+    <h2 id="limits-title">What this tool cannot do</h2>
+    <ul class="limits">
+      <li>It reads only the file you choose. It cannot open Notes or read the Notes database.</li>
+      <li>It cannot recover handwriting, text, or margins that are missing from the export. A clipped, blurry, or already-paginated export stays that way.</li>
+      <li>It does not remove, replace, or tidy the source paper background. The background in the export is kept as it is.</li>
+      <li>It rejects password-protected PDFs and PDFs that already contain more than one page.</li>
+      <li>Nothing is uploaded. The PDF is built in this tab, and the only file it reads is the one you pick.</li>
+    </ul>
+  </section>
+
+  <footer>
+    <p>No account, no upload, no cloud conversion. NotePress keeps your notes on your device.</p>
+    <p>Once loaded, this tab works offline. Keep it open until you save your PDF.</p>
+    <nav class="footer-links" aria-label="Downloads and notices">
+      <a href="NotePress.html" download>Download standalone copy</a>
+      <a href="vendor/NOTICES.txt">Third-party notices</a>
+      <a href="vendor/LICENSE-pdf-lib.md">pdf-lib license</a>
+    </nav>
+    <p class="hint footer-hint">On iPad, this hosted Safari page is the recommended entry. No install or account is required.</p>
+  </footer>
+</div>
+
+<noscript>
+  <p class="noscript">This page needs JavaScript to paginate the file locally. Enable JavaScript in Safari, then reload.</p>
+</noscript>
+</body>
+</html>
