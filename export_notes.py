@@ -45,8 +45,15 @@ def _fields(data, target=None):
     # Only the requested field's payload is sliced; everything else advances
     # by its length so malformed trailing bytes are still rejected.
     index = 0
-    while index < len(data):
-        tag, index = varint(data, index)
+    size = len(data)
+    while index < size:
+        # Paper's common field tags fit in one byte; larger tags still use the
+        # full decoder, including its truncation checks.
+        tag = data[index]
+        if tag < 128:
+            index += 1
+        else:
+            tag, index = varint(data, index)
         number, wire = tag >> 3, tag & 7
         if number < 1:
             raise ValueError('Invalid protobuf field')
@@ -55,14 +62,14 @@ def _fields(data, target=None):
             value, index = varint(data, index)
         elif wire in (1, 5):
             count = 8 if wire == 1 else 4
-            if index + count > len(data):
+            if index + count > size:
                 raise ValueError('Truncated protobuf field')
             value = data[index:index + count] if capture else None
             index += count
         elif wire == 2:
             count, index = varint(data, index)
             end = index + count
-            if end > len(data):
+            if end > size:
                 raise ValueError('Truncated protobuf field')
             value = data[index:end] if capture else None
             index = end
