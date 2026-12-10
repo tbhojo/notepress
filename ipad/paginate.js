@@ -624,7 +624,8 @@
     var cornerX = [0, Math.floor((cornerWidth - 1) / 3), Math.floor((cornerWidth - 1) * 2 / 3), cornerWidth - 1];
     var row = new Uint8Array(rowBytes);
     var previous = new Uint8Array(rowBytes);
-    var carry = new Uint8Array(0);
+    var rowUsed = 0;
+    var filter = 0;
     var y = 0;
     var sampled = 0;
     var transparent = 0;
@@ -666,42 +667,33 @@
       }
     }
 
-    function processRow(source, start) {
-      if (y >= height) {
-        fail("This PNG contains more image data than its header declares.");
-      }
-      var filter = source[start];
-      if (filter > 4) {
-        fail("This PNG uses an invalid row filter.");
-      }
-      row.set(source.subarray(start + 1, start + 1 + rowBytes));
-      unfilterRow(row, previous, bytesPerPixel, filter);
-      sample(row, y);
-      y += 1;
-      var oldPrevious = previous;
-      previous = row;
-      row = oldPrevious;
-    }
 
     function feed(chunk) {
-      var buffer;
-      if (carry.length > 0) {
-        buffer = new Uint8Array(carry.length + chunk.length);
-        buffer.set(carry, 0);
-        buffer.set(chunk, carry.length);
-      } else {
-        buffer = chunk;
-      }
       var start = 0;
-      while (buffer.length - start >= png.scanSize) {
-        processRow(buffer, start);
-        start += png.scanSize;
+      while (start < chunk.length) {
+        if (y >= height) fail("This PNG contains more image data than its header declares.");
+        if (rowUsed === 0) {
+          filter = chunk[start++];
+          if (filter > 4) fail("This PNG uses an invalid row filter.");
+          rowUsed = 1; // includes the filter byte, even at a chunk boundary
+        }
+        var n = Math.min(png.scanSize - rowUsed, chunk.length - start);
+        row.set(chunk.subarray(start, start + n), rowUsed - 1);
+        rowUsed += n;
+        start += n;
+        if (rowUsed === png.scanSize) {
+          unfilterRow(row, previous, bytesPerPixel, filter);
+          sample(row, y++);
+          var swap = previous;
+          previous = row;
+          row = swap;
+          rowUsed = 0;
+        }
       }
-      carry = start < buffer.length ? buffer.slice(start) : new Uint8Array(0);
     }
 
     function finish() {
-      if (y !== height || carry.length !== 0) {
+      if (y !== height || rowUsed !== 0) {
         fail("This PNG is missing image data or is damaged.");
       }
       return {
