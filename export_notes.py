@@ -6,8 +6,8 @@ See README.md for the tested format and compatibility limits.
 """
 # SPDX-License-Identifier: MIT
 import argparse
+import contextlib
 from datetime import datetime, timedelta, timezone
-from functools import lru_cache
 import json
 import math
 import os
@@ -27,6 +27,8 @@ NOTES = Path.home() / 'Library/Group Containers/group.com.apple.notes'
 
 
 def varint(data, index):
+    if index < len(data) and data[index] < 128:
+        return data[index], index + 1
     value = shift = 0
     while index < len(data) and shift <= 63:
         byte = data[index]
@@ -38,43 +40,55 @@ def varint(data, index):
     raise ValueError('Invalid protobuf integer')
 
 
-def parse(data):
+def _fields(data, target=None):
+    # One framing/validation pass shared by parse(), values() and first().
+    # Only the requested field's payload is sliced; everything else advances
+    # by its length so malformed trailing bytes are still rejected.
     index = 0
-    fields = []
     while index < len(data):
         tag, index = varint(data, index)
         number, wire = tag >> 3, tag & 7
         if number < 1:
             raise ValueError('Invalid protobuf field')
+        capture = target is None or number == target
         if wire == 0:
             value, index = varint(data, index)
         elif wire in (1, 5):
             count = 8 if wire == 1 else 4
-            value = data[index:index + count]
-            index += count
-            if len(value) != count:
+            if index + count > len(data):
                 raise ValueError('Truncated protobuf field')
+            value = data[index:index + count] if capture else None
+            index += count
         elif wire == 2:
             count, index = varint(data, index)
-            value = data[index:index + count]
-            index += count
-            if len(value) != count:
+            end = index + count
+            if end > len(data):
                 raise ValueError('Truncated protobuf field')
+            value = data[index:end] if capture else None
+            index = end
         else:
             raise ValueError('Unsupported protobuf wire type')
-        fields.append((number, wire, value))
-    return fields
+        if capture:
+            yield number, wire, value
+
+
+def parse(data):
+    return list(_fields(data))
 
 
 def values(data, number):
-    return [value for field, wire, value in parse(data) if field == number]
+    return [value for _, _, value in _fields(data, number)]
 
 
 def first(data, number):
-    result = values(data, number)
-    if not result:
+    missing = object()
+    result = missing
+    for _, _, value in _fields(data, number):
+        if result is missing:
+            result = value
+    if result is missing:
         raise ValueError('Missing field %d in drawing data' % number)
-    return result[0]
+    return result
 
 
 def packed(data):
@@ -87,6 +101,8 @@ def packed(data):
 
 
 def encode_int(value):
+    if value < 128:
+        return bytes((value,))
     result = bytearray()
     while value > 127:
         result.append((value & 127) | 128)
@@ -102,12 +118,21 @@ def field(number, value):
 
 
 class PaperDrawing:
-    def __init__(self, database):
-        with sqlite3.connect(str(database)) as connection:
-            self.rows = {
+    def __init__(self, database, *, connection=None):
+        def load(connection):
+            return {
                 key: data[8:] if data[:4] == b'crdt' else data
                 for key, data in connection.execute('SELECT Id, Data FROM Reference')
             }
+
+        if connection is None:
+            with contextlib.closing(sqlite3.connect(str(database))) as owned:
+                self.rows = load(owned)
+        else:
+            self.rows = load(connection)
+        self._schemas = {}
+        self._metadata_cache = {}
+        self._metadata_active = set()
         if b'\xff' not in self.rows:
             raise ValueError('Unsupported Paper database: no root record')
         canvas_ids = self.references(self.rows[b'\xff'])
@@ -115,7 +140,8 @@ class PaperDrawing:
             raise ValueError('Unsupported Paper canvas structure')
         canvas = self.record_fields(canvas_ids[0])
         # Unsupported objects must never silently disappear from a successful PDF.
-        if set(canvas) - {'bounds', 'frame', 'drawing', 'subelements'} or 'drawing' not in canvas:
+        if (set(canvas) - {'bounds', 'frame', 'drawing', 'subelements'}
+                or 'drawing' not in canvas or 'bounds' not in canvas):
             raise ValueError('Unsupported canvas elements; this exporter supports pen strokes and unfilled circles/ellipses')
         self.shapes = self.canvas_shapes(canvas['subelements']) if 'subelements' in canvas else []
         rect = first(canvas['bounds'], 4)
@@ -126,51 +152,90 @@ class PaperDrawing:
         if len(drawing_ids) != 1:
             raise ValueError('Unsupported drawing reference')
         drawing = self.record_fields(drawing_ids[0])
-        if set(drawing) - {'canvasBounds', 'strokes'}:
+        if set(drawing) - {'canvasBounds', 'strokes'} or 'strokes' not in drawing:
             raise ValueError('Unsupported drawing elements')
         roots = self.references(drawing['strokes'])
         self.leaves = [leaf for root in roots for leaf in self.leaf_strokes(root)]
         if (not self.leaves and not self.shapes) or len(self.leaves) != len(set(self.leaves)):
             raise ValueError('Empty drawing or unsupported repeated stroke references')
-        # Per-instance caches avoid retaining data across batch exports.
-        self.metadata = lru_cache(maxsize=None)(self._metadata)
 
     def references(self, data):
         result = []
-        try:
-            fields = parse(data)
-        except ValueError:
-            return []
-        for number, wire, value in fields:
-            if wire == 2:
-                if value in self.rows:
-                    result.append(value)
+        seen = set()
+
+        def visit(value):
+            try:
+                fields = parse(value)
+            except ValueError:
+                return
+            for number, wire, item in fields:
+                if wire != 2 or item in seen:
+                    continue
+                seen.add(item)
+                if item in self.rows:
+                    result.append(item)
                 else:
-                    result.extend(self.references(value))
-        return list(dict.fromkeys(result))
+                    visit(item)
+
+        visit(data)
+        return result
 
     def body(self, key):
         return first(self.rows[key], 1)
 
+    def _schema_names(self, schema):
+        names = self._schemas.get(schema)
+        if names is None:
+            names = tuple(value.decode('utf-8') for value in values(schema, 2))
+            self._schemas[schema] = names
+        return names
+
     def record_fields(self, key):
-        body = first(self.body(key), 4)
-        names = [value.decode('utf-8') for value in values(first(self.rows[key], 6), 2)]
-        keys = packed(first(body, 1))
-        registers = values(body, 2)
+        row_fields = parse(self.rows[key])
+        body = schema = None
+        for number, wire, value in row_fields:
+            if number == 1 and body is None:
+                body = value
+            elif number == 6 and schema is None:
+                schema = value
+        if body is None:
+            raise ValueError('Missing field 1 in drawing data')
+        if schema is None:
+            raise ValueError('Missing field 6 in drawing data')
+        body_fields = parse(first(body, 4))
+        keys = None
+        registers = []
+        for number, wire, value in body_fields:
+            if number == 1 and keys is None:
+                keys = packed(value)
+            elif number == 2:
+                registers.append(value)
+        if keys is None:
+            raise ValueError('Missing field 1 in drawing data')
         if len(keys) != len(registers):
             raise ValueError('Unsupported record fields')
+        names = self._schema_names(schema)
         result = {}
         for index, register in zip(keys, registers):
-            kind = parse(register)[0][0]
+            if index >= len(names):
+                raise ValueError('Unsupported record field index %d' % index)
+            name = names[index]
+            decoded = parse(register)
+            if not decoded:
+                raise ValueError('Unsupported empty record value')
+            kind = decoded[0][0]
             if kind == 1:
-                value = first(first(register, 1), 2)
-            elif kind == 9 and names[index] in ('strokes', 'subelements'):
+                nested = next((value for number, wire, value in decoded if number == 1), None)
+                if nested is None:
+                    raise ValueError('Missing field 1 in drawing data')
+                value = first(nested, 2)
+            elif kind == 9 and name in ('strokes', 'subelements'):
                 value = register
-            elif kind == 4 and names[index] == 'secondaryProperties':
+            elif kind == 4 and name == 'secondaryProperties':
                 value = register
             else:
-                raise ValueError('Unsupported record value for %r (record kind %d)' % (names[index], kind))
-            result[names[index]] = value
+                raise ValueError('Unsupported record value for %r (record kind %d)' % (name, kind))
+            result[name] = value
         return result
 
     def canvas_shapes(self, collection):
@@ -187,12 +252,14 @@ class PaperDrawing:
                 raise ValueError('Unsupported canvas shape; only unfilled circles/ellipses are supported')
             if 'secondaryProperties' in record:
                 secondary = first(record['secondaryProperties'], 4)
-                names = [value.decode('utf-8') for value in values(first(self.rows[key], 6), 2)]
+                names = self._schema_names(first(self.rows[key], 6))
                 indexes = packed(first(secondary, 1))
                 registers = values(secondary, 2)
                 if len(indexes) != len(registers):
                     raise ValueError('Unsupported shape secondary properties')
                 for index, register in zip(indexes, registers):
+                    if index >= len(names):
+                        raise ValueError('Unsupported shape secondary property index %d' % index)
                     value = first(first(register, 1), 2)
                     if names[index] != 'resizeBehavior' or parse(value) != [(5, 0, 0)]:
                         raise ValueError('Unsupported shape secondary property %r' % names[index])
@@ -223,10 +290,11 @@ class PaperDrawing:
     def leaf_strokes(self, key, depth=0):
         if depth > 50:
             raise ValueError('Drawing reference nesting is too deep')
-        number, wire, value = parse(self.body(key))[0]
+        decoded = parse(self.body(key))
+        if not decoded:
+            raise ValueError('Unsupported empty stroke collection')
+        number, wire, value = decoded[0]
         if number == 4:
-            if set(self.record_fields(key)) != {'inherited', 'properties'}:
-                raise ValueError('Unsupported stroke record')
             return [key]
         if number in (1, 6):
             return [leaf for reference in self.references(value)
@@ -250,81 +318,130 @@ class PaperDrawing:
         return None
 
     def _metadata(self, key):
-        record = self.record_fields(key)
-        if set(record) - {'inherited', 'ink', 'transform'}:
-            raise ValueError('Unsupported inherited drawing properties')
-        result = {}
-        if 'inherited' in record:
-            references = self.references(record['inherited'])
-            if len(references) != 1:
-                raise ValueError('Unsupported inherited reference')
-            result.update(self.metadata(references[0]))
-        if 'ink' in record:
-            ink = self.find_ink(record['ink'])
-            if ink is None:
-                raise ValueError('Unsupported ink data')
-            if first(ink, 2) != b'com.apple.ink.pen':
-                raise ValueError('Only pen ink is supported; other brushes need separate rendering')
-            result['ink'] = ink
-        if 'transform' in record:
-            raw = first(record['transform'], 4)
-            if len(raw) != 48:
-                raise ValueError('Unsupported stroke transform')
-            result['transform'] = struct.unpack('>6d', raw)
+        cached = self._metadata_cache.get(key)
+        if cached is not None:
+            return cached
+        if key in self._metadata_active:
+            raise ValueError('Drawing property inheritance cycle')
+        self._metadata_active.add(key)
+        try:
+            record = self.record_fields(key)
+            if set(record) - {'inherited', 'ink', 'transform'}:
+                raise ValueError('Unsupported inherited drawing properties')
+            result = {}
+            if 'inherited' in record:
+                references = self.references(record['inherited'])
+                if len(references) != 1:
+                    raise ValueError('Unsupported inherited reference')
+                result.update(self._metadata(references[0]))
+            if 'ink' in record:
+                ink = self.find_ink(record['ink'])
+                if ink is None:
+                    raise ValueError('Unsupported ink data')
+                if first(ink, 2) != b'com.apple.ink.pen':
+                    raise ValueError('Only pen ink is supported; other brushes need separate rendering')
+                result['ink'] = ink
+            if 'transform' in record:
+                raw = first(record['transform'], 4)
+                if len(raw) != 48:
+                    raise ValueError('Unsupported stroke transform')
+                result['transform'] = struct.unpack('>6d', raw)
+            self._metadata_cache[key] = result
+            return result
+        finally:
+            self._metadata_active.discard(key)
+
+    def _stroke_properties(self, record):
+        properties = first(record['properties'], 14)
+        keys = packed(first(properties, 1))
+        vals = values(properties, 2)
+        if len(keys) != len(vals):
+            raise ValueError('Unsupported stroke properties')
+        result = dict(zip(keys, vals))
+        if set(result) - {0, 2, 3, 4, 9}:
+            raise ValueError('Unsupported stroke features; no PDF was produced')
+        if not {0, 2, 3, 9}.issubset(result):
+            raise ValueError('Missing required stroke properties')
+        for enum_key in (2, 9):
+            if first(result[enum_key], 5) != 0:
+                raise ValueError('Unsupported stroke variant')
         return result
+
+    def _stroke_path(self, properties):
+        path_ids = self.references(properties[3])
+        if len(path_ids) != 1:
+            raise ValueError('Unsupported stroke path reference')
+        return first(first(first(self.body(path_ids[0]), 10), 1), 2)
 
     def save_classic_drawing(self, output):
         inks = []
-        strokes = []
+        ink_indexes = {}
+        transforms = {}
+        plans = []
         stats = {'strokes': 0, 'masks': 0, 'transforms': 0}
         for leaf in self.leaves:
             record = self.record_fields(leaf)
+            if set(record) != {'inherited', 'properties'}:
+                raise ValueError('Unsupported stroke record')
             inherited = self.references(record['inherited'])
             if len(inherited) != 1:
                 raise ValueError('Unsupported stroke inheritance')
-            metadata = self.metadata(inherited[0])
+            key = inherited[0]
+            metadata = self._metadata(key)
+            if 'ink' not in metadata:
+                raise ValueError('Missing ink in inherited drawing properties')
             ink = metadata['ink']
-            if ink not in inks:
+            ink_index = ink_indexes.get(ink)
+            if ink_index is None:
+                ink_index = len(inks)
                 inks.append(ink)
-            properties = first(record['properties'], 14)
-            keys = packed(first(properties, 1))
-            vals = values(properties, 2)
-            if len(keys) != len(vals):
-                raise ValueError('Unsupported stroke properties')
-            properties = dict(zip(keys, vals))
-            if set(properties) - {0, 2, 3, 4, 9}:
-                raise ValueError('Unsupported stroke features; no PDF was produced')
-            for enum_key in (2, 9):
-                if first(properties[enum_key], 5) != 0:
-                    raise ValueError('Unsupported stroke variant')
-            path_ids = self.references(properties[3])
-            if len(path_ids) != 1:
-                raise ValueError('Unsupported stroke path reference')
-            path = first(first(first(self.body(path_ids[0]), 10), 1), 2)
+                ink_indexes[ink] = ink_index
+            if key in transforms:
+                transform = transforms[key]
+            else:
+                transform = None
+                if 'transform' in metadata:
+                    transform = b''.join(
+                        encode_int((number << 3) | 5) + struct.pack('<f', value)
+                        for number, value in enumerate(metadata['transform'], 1))
+                transforms[key] = transform
+            if transform is not None:
+                stats['transforms'] += 1
+            properties = self._stroke_properties(record)
+            path = self._stroke_path(properties)
+            mask = first(properties[4], 4) if 4 in properties else None
+            if mask is not None:
+                stats['masks'] += 1
             if len(leaf) != 17:
                 raise ValueError('Unsupported stroke identifier')
-            stroke = (field(1, leaf[1:]) + field(2, b'\x08\x00\x10\x01\x18\x01')
-                      + field(3, b'\x08\x00\x10\x01\x18\x00')
-                      + field(4, inks.index(ink)) + field(5, path)
-                      + field(8, first(properties[0], 1)))
-            if 'transform' in metadata:
-                transform = b''.join(encode_int((number << 3) | 5) + struct.pack('<f', value)
-                                     for number, value in enumerate(metadata['transform'], 1))
-                stroke += field(7, transform)
-                stats['transforms'] += 1
-            if 4 in properties:
-                stroke += first(properties[4], 4)
-                stats['masks'] += 1
-            strokes.append(stroke)
+            plans.append((leaf, ink_index, path, mask, transform, first(properties[0], 1)))
             stats['strokes'] += 1
-        content = (field(2, bytes(16)) + field(2, uuid.uuid4().bytes)
-                   + field(3, b'\x08\x00\x10\x00\x18\x00')
-                   + field(3, b'\x08\x01\x10\x01\x18\x01')
-                   + b''.join(field(4, ink) for ink in inks)
-                   + b''.join(field(5, stroke) for stroke in strokes)
-                   + field(7, b'\x08\x00\x10\x00\x18\x00')
-                   + field(8, uuid.uuid4().bytes))
-        output.write_bytes(b'wrd\xf0\x01\x00\x08\x00' + content)
+        # Serialize in one buffered pass: inks must precede strokes but each
+        # stroke is written field-by-field without a second whole-payload copy.
+        constants = (field(2, b'\x08\x00\x10\x01\x18\x01'),
+                     field(3, b'\x08\x00\x10\x01\x18\x00'))
+        stroke_tag = encode_int(5 << 3 | 2)
+        with output.open('wb') as stream:
+            stream.write(b'wrd\xf0\x01\x00\x08\x00')
+            stream.write(field(2, bytes(16)))
+            stream.write(field(2, uuid.uuid4().bytes))
+            stream.write(field(3, b'\x08\x00\x10\x00\x18\x00'))
+            stream.write(field(3, b'\x08\x01\x10\x01\x18\x01'))
+            for ink in inks:
+                stream.write(field(4, ink))
+            for leaf, ink_index, path, mask, transform, stroke_id in plans:
+                parts = [field(1, leaf[1:]), constants[0], constants[1],
+                         field(4, ink_index), field(5, path), field(8, stroke_id)]
+                if transform is not None:
+                    parts.append(field(7, transform))
+                if mask is not None:
+                    parts.append(mask)
+                stream.write(stroke_tag)
+                stream.write(encode_int(sum(len(part) for part in parts)))
+                for part in parts:
+                    stream.write(part)
+            stream.write(field(7, b'\x08\x00\x10\x00\x18\x00'))
+            stream.write(field(8, uuid.uuid4().bytes))
         return stats
 
 
@@ -332,7 +449,7 @@ def readonly(path):
     return sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)
 
 
-def active_notes(titles=(), note_id=None):
+def active_notes(titles=(), note_id=None, connection=None):
     query = (
         'SELECT n.Z_PK, n.ZIDENTIFIER, n.ZTITLE1, COALESCE(f.ZTITLE2, \'\'), '
         'n.ZCREATIONDATE3, n.ZMODIFICATIONDATE1 '
@@ -351,8 +468,13 @@ def active_notes(titles=(), note_id=None):
         parameters.append(note_id)
     query += (' ORDER BY n.ZMODIFICATIONDATE1 DESC, n.ZCREATIONDATE3 DESC, '
               'n.ZTITLE1 COLLATE NOCASE, f.ZTITLE2, n.ZIDENTIFIER')
-    with readonly(NOTES / 'NoteStore.sqlite') as connection:
-        return connection.execute(query, parameters).fetchall()
+    if connection is None:
+        connection = readonly(NOTES / 'NoteStore.sqlite')
+        try:
+            return connection.execute(query, parameters).fetchall()
+        finally:
+            connection.close()
+    return connection.execute(query, parameters).fetchall()
 
 
 def print_note_list(titles=()):
@@ -379,50 +501,127 @@ def print_note_list(titles=()):
         print('  '.join(value.ljust(width) for value, width in zip(row, widths)).rstrip())
 
 
-def locate_note(title, note_id=None):
-    matches = active_notes((title,), note_id)
+def locate_note(title, note_id=None, connection=None):
+    if connection is None:
+        connection = readonly(NOTES / 'NoteStore.sqlite')
+        try:
+            return locate_note(title, note_id, connection)
+        finally:
+            connection.close()
+    matches = active_notes((title,), note_id, connection)
     if len(matches) != 1:
         raise ValueError('Expected one note named %r; found %d. Run --list with the title to find note IDs, then select one with --note-id.' % (title, len(matches)))
-    with readonly(NOTES / 'NoteStore.sqlite') as connection:
-        attachments = connection.execute(
-            'SELECT ZIDENTIFIER,ZTYPEUTI,ZACCOUNT1 FROM ZICCLOUDSYNCINGOBJECT '
-            'WHERE ZNOTE=? AND COALESCE(ZMARKEDFORDELETION,0)=0', (matches[0][0],)).fetchall()
-        if len(attachments) != 1 or attachments[0][1] != 'com.apple.paper':
-            raise ValueError('Supported notes must contain exactly one Paper drawing and no other attachments')
-        # A note with typed text must not silently lose that text.
-        note_data = connection.execute('SELECT ZDATA FROM ZICNOTEDATA WHERE ZNOTE=?', (matches[0][0],)).fetchone()
-        if note_data:
-            import gzip
+    attachments = connection.execute(
+        'SELECT a.ZIDENTIFIER,a.ZTYPEUTI,c.ZIDENTIFIER '
+        'FROM ZICCLOUDSYNCINGOBJECT a '
+        'LEFT JOIN ZICCLOUDSYNCINGOBJECT c ON c.Z_PK=a.ZACCOUNT1 '
+        'WHERE a.ZNOTE=? AND COALESCE(a.ZMARKEDFORDELETION,0)=0', (matches[0][0],)).fetchall()
+    if len(attachments) != 1 or attachments[0][1] != 'com.apple.paper':
+        raise ValueError('Supported notes must contain exactly one Paper drawing and no other attachments')
+    attachment_id, _, account_id = attachments[0]
+    if not account_id:
+        raise ValueError('Notes account could not be located')
+    path = NOTES / 'Accounts' / account_id / 'Paper/Bundles' / (attachment_id + '.bundle') / 'Database/data.sqlite3'
+    if not path.is_file():
+        raise ValueError('The drawing has not been downloaded to this Mac. Open it in Notes and retry.')
+    # A note with typed text must not silently lose that text.
+    note_data = connection.execute('SELECT ZDATA FROM ZICNOTEDATA WHERE ZNOTE=?', (matches[0][0],)).fetchone()
+    if note_data:
+        import gzip
+        import zlib
+        try:
             document = gzip.decompress(note_data[0])
-            # Document.field2 -> note wrapper.field3 -> body.field2 UTF-8 text.
-            texts = []
-            for note in values(document, 2):
-                for body in values(note, 3):
-                    texts.extend(values(body, 2))
-            if not texts:
-                raise ValueError('Could not verify that the note has no typed body text')
-            if any(text.decode('utf-8').replace('\ufffc', '').strip() for text in texts):
-                raise ValueError('This note also has typed text; this pen-only exporter would omit it')
-        attachment_id, _, account_pk = attachments[0]
-        account = connection.execute('SELECT ZIDENTIFIER FROM ZICCLOUDSYNCINGOBJECT WHERE Z_PK=?', (account_pk,)).fetchone()
-        if not account:
-            raise ValueError('Notes account could not be located')
-        path = NOTES / 'Accounts' / account[0] / 'Paper/Bundles' / (attachment_id + '.bundle') / 'Database/data.sqlite3'
-        if not path.is_file():
-            raise ValueError('The drawing has not been downloaded to this Mac. Open it in Notes and retry.')
-        return path
+        except (OSError, EOFError, zlib.error) as error:
+            raise ValueError('The note data is corrupt; cannot verify that the note has no typed text') from error
+        # Document.field2 -> note wrapper.field3 -> body.field2 UTF-8 text.
+        texts = []
+        for note in values(document, 2):
+            for body in values(note, 3):
+                texts.extend(values(body, 2))
+        if not texts:
+            raise ValueError('Could not verify that the note has no typed body text')
+        if any(text.decode('utf-8').replace('\ufffc', '').strip() for text in texts):
+            raise ValueError('This note also has typed text; this pen-only exporter would omit it')
+    return path
 
 
 def renderer():
     binary = HERE / 'renderer'
     source = HERE / 'renderer.mm'
-    if not binary.exists() or binary.stat().st_mtime < max(source.stat().st_mtime, (HERE / 'Info.plist').stat().st_mtime):
-        print('Compiling the local renderer (first run only)...', flush=True)
-        subprocess.run(['xcrun', 'clang++', '-std=c++17', '-fobjc-arc', '-framework', 'Foundation',
-                        '-framework', 'AppKit', '-framework', 'CoreGraphics', '-framework', 'PencilKit',
-                        str(source), '-Wl,-sectcreate,__TEXT,__info_plist,' + str(HERE / 'Info.plist'),
-                        '-o', str(binary)], check=True)
+    plist = HERE / 'Info.plist'
+    script = Path(__file__).resolve()
+    stamp = HERE / 'build' / 'renderer-build.json'
+    command = ['xcrun', 'clang++', '-std=c++17', '-O2', '-fobjc-arc', '-framework', 'Foundation',
+               '-framework', 'AppKit', '-framework', 'CoreGraphics', '-framework', 'PencilKit',
+               str(source), '-Wl,-sectcreate,__TEXT,__info_plist,' + str(plist),
+               '-o', str(binary)]
+    inputs = {}
+    for path in (script, source, plist):
+        try:
+            info = os.stat(path)
+        except FileNotFoundError:
+            inputs[str(path)] = None
+        else:
+            inputs[str(path)] = [info.st_mtime_ns, info.st_size]
+    try:
+        recorded = json.loads(stamp.read_text())
+    except (OSError, ValueError):
+        recorded = None
+    try:
+        binary_info = os.stat(binary)
+    except FileNotFoundError:
+        binary_info = None
+    up_to_date = False
+    if binary_info is not None and recorded == {'command': command, 'inputs': inputs}:
+        newest_input = max((value[0] for value in inputs.values() if value), default=0)
+        up_to_date = binary_info.st_mtime_ns >= newest_input
+    if not up_to_date:
+        print('Compiling the local renderer...', flush=True)
+        subprocess.run(command, check=True)
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        # Record the inputs used for the decision, so a mid-build edit triggers
+        # another rebuild instead of being mistaken for a fresh binary.
+        stamp.write_text(json.dumps({'command': command, 'inputs': inputs}))
     return binary
+
+
+def snapshot(source, destination, attempts=3):
+    sources = [source, Path(str(source) + '-wal')]
+    targets = [destination, Path(str(destination) + '-wal')]
+
+    def fingerprint():
+        result = []
+        for file in sources:
+            try:
+                info = os.stat(file)
+            except FileNotFoundError:
+                result.append(None)
+            else:
+                result.append((info.st_ino, info.st_size, info.st_mtime_ns))
+        return result
+
+    for attempt in range(attempts):
+        before = fingerprint()
+        if before[0] is None:
+            if attempt + 1 == attempts:
+                raise FileNotFoundError(str(sources[0]))
+            continue
+        try:
+            for original, target, signature in zip(sources, targets, before):
+                if signature is not None:
+                    shutil.copyfile(str(original), str(target))
+                else:
+                    try:
+                        target.unlink()
+                    except FileNotFoundError:
+                        pass
+        except FileNotFoundError:
+            # A sidecar can disappear between stat and copy; retry with fresh
+            # fingerprints. Permission errors and other OSErrors propagate.
+            continue
+        if before == fingerprint():
+            return
+    raise RuntimeError('Notes changed during the snapshot; wait for editing/sync to finish and retry')
 
 
 def export(title, destination, overwrite, note_id=None):
@@ -434,40 +633,34 @@ def export(title, destination, overwrite, note_id=None):
     # Everything after this snapshot operates on local temporary copies.
     with tempfile.TemporaryDirectory(prefix='apple-notes-export-') as temp:
         temp = Path(temp)
-        snapshot = temp / 'drawing.sqlite3'
+        snapshot_file = temp / 'drawing.sqlite3'
         # Snapshot source files without requiring SQLite to create a shared-memory
         # sidecar beside the live Notes database. Retry if Notes changes them.
-        source_files = [source, Path(str(source) + '-wal')]
-        def fingerprint():
-            return [(file.stat().st_ino, file.stat().st_size, file.stat().st_mtime_ns)
-                    if file.exists() else None for file in source_files]
-        for attempt in range(3):
-            before = fingerprint()
-            for original, signature in zip(source_files, before):
-                target = snapshot if original == source else Path(str(snapshot) + '-wal')
-                if signature is not None:
-                    shutil.copyfile(str(original), str(target))
-                elif target.exists():
-                    target.unlink()
-            if before == fingerprint():
-                break
-        else:
-            raise RuntimeError('Notes changed during the snapshot; wait for editing/sync to finish and retry')
-        with sqlite3.connect(str(snapshot)) as check:
+        snapshot(source, snapshot_file)
+        check = sqlite3.connect(str(snapshot_file))
+        try:
             if check.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
                 raise RuntimeError('The drawing snapshot failed its integrity check')
-        drawing = PaperDrawing(snapshot)
+            drawing = PaperDrawing(snapshot_file, connection=check)
+        finally:
+            check.close()
         classic = temp / 'original-strokes.drawing'
         stats = drawing.save_classic_drawing(classic)
+        width = drawing.width
+        shapes_data = drawing.shapes
+        # The renderer only needs the classic drawing; release the parsed CRDT
+        # graph before the subprocess so it does not stay resident there.
+        drawing.rows.clear()
+        del drawing
         print('%s: %d strokes, %d moved strokes, %d erasure masks, %d circles/ellipses' %
-              (title, stats['strokes'], stats['transforms'], stats['masks'], len(drawing.shapes)), flush=True)
+              (title, stats['strokes'], stats['transforms'], stats['masks'], len(shapes_data)), flush=True)
         # Keep the previous output intact until rendering and coverage checks pass.
         with tempfile.TemporaryDirectory(prefix='.notes-export-', dir=str(destination.parent)) as stage:
             staged = Path(stage) / 'export.pdf'
-            command = [str(renderer()), str(classic), str(drawing.width), str(staged), title]
-            if drawing.shapes:
+            command = [str(renderer()), str(classic), str(width), str(staged), title]
+            if shapes_data:
                 shapes = temp / 'shapes.json'
-                shapes.write_text(json.dumps(drawing.shapes))
+                shapes.write_text(json.dumps(shapes_data))
                 command.append(str(shapes))
             result = subprocess.run(command,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -511,10 +704,24 @@ def main():
         parser.error('--note-id requires exactly one note')
     if args.output and len(titles) != 1:
         parser.error('--output requires exactly one note')
-    errors = 0
-    for title in titles:
+
+    def destination_for(title):
         safe = re.sub(r'[/\\:\x00-\x1f]', '_', title).strip() or 'Untitled'
-        destination = (args.output or args.output_dir / (safe + '.pdf')).expanduser().resolve()
+        if set(safe) == {'.'}:
+            safe = 'Untitled'
+        return (args.output or args.output_dir / (safe + '.pdf')).expanduser().resolve()
+
+    destinations = [destination_for(title) for title in titles]
+    owners = {}
+    import unicodedata
+    for title, destination in zip(titles, destinations):
+        key = unicodedata.normalize('NFC', str(destination)).casefold()
+        if key in owners:
+            parser.error('Titles %r and %r would both export to %s; export them separately with different --output paths'
+                         % (owners[key], title, destination))
+        owners[key] = title
+    errors = 0
+    for title, destination in zip(titles, destinations):
         try:
             export(title, destination, args.overwrite, args.note_id)
         except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.CalledProcessError, RecursionError) as error:

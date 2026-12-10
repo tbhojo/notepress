@@ -40,7 +40,8 @@ script from another app, that app may need the permission instead.
 
 Open the note in Notes first so its drawing has downloaded to this Mac. Pause
 editing while it exports. Existing output files are left alone unless you pass
-`--overwrite`.
+`--overwrite`. If two titles in a batch would write to the same PDF, export
+them separately with different `--output` paths.
 
 ## Command options
 You can combine options after the note title. Put titles and paths in quotes if
@@ -70,8 +71,9 @@ other shapes, and older drawing formats aren't supported yet. The exporter stops
 when it finds an unsupported feature rather than quietly leaving it out.
 
 Pages use US Letter size. Breaks go in gaps where possible; a small overlap keeps
-ink visible when a long diagram crosses a break. The result is a PDF you can
-import elsewhere, not editable pen strokes in another app's native format.
+ink visible when a long diagram crosses a break. The export skips empty leading
+pages. You can import the PDF elsewhere, but its contents won't become editable
+pen strokes in the other app.
 
 This uses an undocumented Notes file format and private PencilKit methods.
 An OS update could break it. Keep the original note and give the PDF a quick look

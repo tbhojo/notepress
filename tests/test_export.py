@@ -86,14 +86,16 @@ class PaperShapeTests(unittest.TestCase):
             result = subprocess.run([str(exporter.renderer()), str(classic), str(drawing.width),
                                      str(pdf), 'Synthetic', str(shapes)],
                                     capture_output=True, text=True, check=True)
-            self.assertIn('Verified 2 pages, every visible stroke, and 1 ellipses', result.stdout)
+            self.assertIn('Verified 1 pages, every visible stroke, and 1 ellipses', result.stdout)
             data = pdf.read_bytes()
-            self.assertEqual(len(re.findall(rb'/Type /Page\b', data)), 2)
+            self.assertEqual(len(re.findall(rb'/Type /Page\b', data)), 1)
             streams = re.findall(rb'stream\r?\n(.*?)\r?\nendstream', data, re.DOTALL)
             content = b'\n'.join(zlib.decompress(stream) for stream in streams)
             self.assertIn(b' c', content)  # ellipse is a vector Bezier path
             self.assertIn(b' S', content)  # stroked, without a painted fill
             self.assertNotIn(b'/Subtype /Image', data)
+            # The ellipse is the first visible content, so no blank leading page.
+            self.assertIn('y 1781.00..1876.00', result.stdout)
 
 
 class NoteLookupTests(unittest.TestCase):
