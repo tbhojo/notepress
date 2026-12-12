@@ -515,8 +515,12 @@ def locate_note(title, note_id=None, connection=None):
             return locate_note(title, note_id, connection)
         finally:
             connection.close()
-    matches = active_notes((title,), note_id, connection)
+    matches = active_notes(() if title is None else (title,), note_id, connection)
     if len(matches) != 1:
+        if note_id is not None:
+            qualifier = '' if title is None else ' with title %r' % title
+            raise ValueError('Expected one active note for ID %r%s; found %d. Check --list.' %
+                             (note_id, qualifier, len(matches)))
         raise ValueError('Expected one note named %r; found %d. Run --list with the title to find note IDs, then select one with --note-id.' % (title, len(matches)))
     attachments = connection.execute(
         'SELECT a.ZIDENTIFIER,a.ZTYPEUTI,c.ZIDENTIFIER '
@@ -549,7 +553,7 @@ def locate_note(title, note_id=None, connection=None):
             raise ValueError('Could not verify that the note has no typed body text')
         if any(text.decode('utf-8').replace('\ufffc', '').strip() for text in texts):
             raise ValueError('This note also has typed text; this pen-only exporter would omit it')
-    return path
+    return matches[0][2], path
 
 
 def renderer():
@@ -631,11 +635,25 @@ def snapshot(source, destination, attempts=3):
     raise RuntimeError('Notes changed during the snapshot; wait for editing/sync to finish and retry')
 
 
-def export(title, destination, overwrite, note_id=None):
+def _default_destination(title, output_dir):
+    safe = re.sub(r'[/\\:\x00-\x1f]', '_', title).strip() or 'Untitled'
+    if set(safe) == {'.'}:
+        safe = 'Untitled'
+    return (output_dir / (safe + '.pdf')).expanduser().resolve()
+
+
+def export(title, destination, overwrite, note_id=None, *, output_dir=HERE / 'Exports'):
     started = time.perf_counter()
-    if destination.exists() and not overwrite:
-        raise ValueError('Output already exists: %s (use --overwrite to replace it)' % destination)
-    source = locate_note(title, note_id)
+    def check_output(path):
+        if not overwrite and path.exists():
+            raise ValueError('Output already exists: %s (use --overwrite to replace it)' % path)
+
+    if destination is not None:
+        check_output(destination)
+    title, source = locate_note(title, note_id)
+    if destination is None:
+        destination = _default_destination(title, output_dir)
+        check_output(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     # Everything after this snapshot operates on local temporary copies.
     with tempfile.TemporaryDirectory(prefix='apple-notes-export-') as temp:
@@ -692,10 +710,12 @@ def main():
                         help='Folder for exported PDFs (default: Exports beside the script)')
     parser.add_argument('--overwrite', action='store_true',
                         help='Allow replacing an existing output PDF; never changes the source note')
-    parser.add_argument('--note-id', help='Select one note UUID from --list; also provide its exact title')
+    parser.add_argument('--note-id', help='Export one note by ID from --list. No title needed; an optional title must match.')
     parser.add_argument('--list', dest='list_notes', action='store_true',
                         help='Show active note IDs, folders, created/updated dates, and titles; newest edits first; optionally filter by exact title')
     args = parser.parse_args()
+    if args.note_id is not None and not args.note_id.strip():
+        parser.error('--note-id requires a nonempty ID from --list')
     if args.list_notes:
         if args.output or args.note_id or args.overwrite:
             parser.error('--list cannot be combined with --output, --note-id, or --overwrite')
@@ -706,22 +726,25 @@ def main():
             print('If macOS blocked Notes access, grant Full Disk Access to the app running this command, then quit and reopen that app.', file=sys.stderr)
             return 1
         return 0
-    titles = args.notes or [input('Apple Notes title: ').strip()]
+    titles = args.notes or [None if args.note_id else input('Apple Notes title: ').strip()]
     if args.note_id and len(titles) != 1:
-        parser.error('--note-id requires exactly one note')
+        parser.error('--note-id accepts at most one title')
     if args.output and len(titles) != 1:
         parser.error('--output requires exactly one note')
 
     def destination_for(title):
-        safe = re.sub(r'[/\\:\x00-\x1f]', '_', title).strip() or 'Untitled'
-        if set(safe) == {'.'}:
-            safe = 'Untitled'
-        return (args.output or args.output_dir / (safe + '.pdf')).expanduser().resolve()
+        if args.output:
+            return args.output.expanduser().resolve()
+        if title is not None:
+            return _default_destination(title, args.output_dir)
+        return None
 
     destinations = [destination_for(title) for title in titles]
     owners = {}
     import unicodedata
     for title, destination in zip(titles, destinations):
+        if destination is None:
+            continue
         key = unicodedata.normalize('NFC', str(destination)).casefold()
         if key in owners:
             parser.error('Titles %r and %r would both export to %s; export them separately with different --output paths'
@@ -730,7 +753,7 @@ def main():
     errors = 0
     for title, destination in zip(titles, destinations):
         try:
-            export(title, destination, args.overwrite, args.note_id)
+            export(title, destination, args.overwrite, args.note_id, output_dir=args.output_dir)
         except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.CalledProcessError, RecursionError) as error:
             errors += 1
             print('ERROR: %s' % error, file=sys.stderr)

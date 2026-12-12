@@ -134,7 +134,7 @@ class NoteLookupTests(unittest.TestCase):
         self.addCleanup(self.patcher.stop)
 
     def test_lookup_returns_requested_drawing(self):
-        self.assertEqual(exporter.locate_note('Example'), self.drawing)
+        self.assertEqual(exporter.locate_note('Example'), ('Example', self.drawing))
 
     def test_recently_deleted_duplicate_is_excluded(self):
         self.db.executescript('''
@@ -144,7 +144,7 @@ class NoteLookupTests(unittest.TestCase):
                 VALUES (11,'deleted-example','Example',10);
         ''')
         self.db.commit()
-        self.assertEqual(exporter.locate_note('Example'), self.drawing)
+        self.assertEqual(exporter.locate_note('Example'), ('Example', self.drawing))
 
     def test_active_duplicates_require_explicit_choice(self):
         self.db.execute('INSERT INTO ZICCLOUDSYNCINGOBJECT '
@@ -153,7 +153,32 @@ class NoteLookupTests(unittest.TestCase):
         self.db.commit()
         with self.assertRaisesRegex(ValueError, '--note-id'):
             exporter.locate_note('Example')
-        self.assertEqual(exporter.locate_note('Example', 'example-note'), self.drawing)
+        self.assertEqual(exporter.locate_note('Example', 'example-note'), ('Example', self.drawing))
+        self.assertEqual(exporter.locate_note(None, 'example-note'), ('Example', self.drawing))
+        with self.assertRaisesRegex(ValueError, 'active note'):
+            exporter.locate_note('Wrong title', 'example-note')
+
+    def test_id_only_uses_current_title_without_prompting(self):
+        self.db.execute("UPDATE ZICCLOUDSYNCINGOBJECT SET ZTITLE1='A/B' WHERE Z_PK=3")
+        self.db.commit()
+        for options, name in [(['--output-dir', str(self.root)], 'A_B.pdf'),
+                              (['--output', str(self.root / 'custom.pdf')], 'custom.pdf')]:
+            destination = self.root / name
+            destination.write_bytes(b'keep')
+            with patch('sys.argv', ['export_notes.py', '--note-id', 'example-note', *options]), \
+                    patch('builtins.input', side_effect=AssertionError('must not prompt')), \
+                    contextlib.redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(exporter.main(), 1)
+            self.assertIn('Output already exists: ' + str(destination.resolve()), errors.getvalue())
+            self.assertEqual(destination.read_bytes(), b'keep')
+
+    def test_unknown_id_does_not_prompt_or_fall_back_to_a_title(self):
+        with patch('sys.argv', ['export_notes.py', '--note-id', 'missing']), \
+                patch('builtins.input', side_effect=AssertionError('must not prompt')), \
+                contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(exporter.main(), 1)
+        self.assertIn('missing', errors.getvalue())
+        self.assertIn('--list', errors.getvalue())
 
     def test_typed_text_is_rejected_instead_of_omitted(self):
         self.db.execute('UPDATE ZICNOTEDATA SET ZDATA=? WHERE ZNOTE=3',

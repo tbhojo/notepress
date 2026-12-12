@@ -69,7 +69,7 @@ they contain spaces. Without any options, `"Lecture notes"` becomes
 | `--output-dir FOLDER` | Put exported PDFs in a different folder, keeping each note's title as its filename. Handy for a batch. The default is `Exports` beside the script. | `python3 export_notes.py "Lecture notes" "Meeting notes" --output-dir ~/Desktop/exports` |
 | `--overwrite` | Allow an existing destination PDF to be replaced after a successful export. Without this flag, the exporter stops rather than replacing it. It never overwrites the original Apple Note. | `python3 export_notes.py "Lecture notes" --output ~/Desktop/notes.pdf --overwrite` |
 | `--list` | Show IDs, folders, created/updated timestamps in local time, and titles, sorted by newest edit first. Lists all active notes, or only exact titles you supply. Excludes Recently Deleted and exports nothing. | `python3 export_notes.py --list "Lecture notes"` |
-| `--note-id ID` | Pick a specific note when several have the same title. Copy its ID from `--list` and also supply the matching title. Works with one note at a time. | `python3 export_notes.py "Lecture notes" --note-id "ID_FROM_LIST"` |
+| `--note-id ID` | Export one note using its ID from `--list`. No title needed. The PDF uses the note's current title unless you set `--output`. If you also give a title, it must match. | `python3 export_notes.py --note-id "ID_FROM_LIST"` |
 | `--help` | Show the available commands and options. Doesn't read your notes or export anything. | `python3 export_notes.py --help` |
 
 When titles are duplicated, `--list` returns every active match, newest edit
